@@ -1,0 +1,82 @@
+name: vacancy-bot
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: vacancy-bot
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install requests beautifulsoup4
+      - name: Check vacancies
+        env:
+          TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          cat > bot.py <<'PY'
+          import json, os, re, sys
+          from urllib.parse import urljoin, urlparse
+          import requests
+          from bs4 import BeautifulSoup
+
+          URL = "https://crewing.portalmorski.pl/oferty-pracy/?job_search=true&s_offer=&dialog_job_cat=&dialog_job_type=5d00f2c62873169a8720963189ff86b1f29d4958&dialog_ship_type=&dialog_agencies="
+
+          def send(text):
+              r = requests.post(f"https://api.telegram.org/bot{os.environ['TOKEN']}/sendMessage",
+                                data={"chat_id": os.environ["CHAT_ID"], "text": text}, timeout=30)
+              if not r.ok:
+                  sys.exit(f"Telegram error {r.status_code}: {r.text}")
+
+          def parse(html):
+              soup = BeautifulSoup(html, "html.parser")
+              dated, other = {}, {}
+              for a in soup.find_all("a", href=True):
+                  link = urljoin(URL, a["href"]).split("#")[0]
+                  p = urlparse(link)
+                  title = " ".join(a.get_text(" ").split())
+                  if p.netloc != urlparse(URL).netloc or not title:
+                      continue
+                  if re.search(r"\d{2}\.\d{2}\.\d{4}", title):
+                      dated[link] = title
+                  elif re.match(r"/oferty-pracy/(?!page/)[^/]+", p.path):
+                      other[link] = title
+              return dated or other
+
+          def main():
+              state = json.load(open("seen.json")) if os.path.exists("seen.json") else None
+              try:
+                  r = requests.get(URL, timeout=60, headers={"User-Agent": "personal-vacancy-bot"})
+                  r.raise_for_status()
+                  jobs = parse(r.text)
+                  if not jobs:
+                      raise ValueError("вакансии на странице не найдены")
+              except Exception as e:
+                  if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+                      send(f"Бот не смог прочитать сайт: {e}")
+                  sys.exit(str(e))
+              if state is None:
+                  sample = "\n\n".join(f"{t}\n{l}" for l, t in list(jobs.items())[:3])
+                  send(f"Бот запущен. Найдено вакансий: {len(jobs)}. Проверьте, что это 3/off:\n\n{sample}")
+                  seen = list(jobs)
+              else:
+                  seen = state
+                  for link, title in jobs.items():
+                      if link not in seen:
+                          send(f"Новая вакансия:\n{title}\n{link}")
+                          seen.append(link)
+              json.dump(seen[-2000:], open("seen.json", "w"))
+
+          main()
+          PY
+          python bot.py
+      - name: Save state
+        run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add seen.json
+          git diff --cached --quiet || (git commit -m "update seen" && git push)
