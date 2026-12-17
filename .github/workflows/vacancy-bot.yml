@@ -19,7 +19,7 @@ jobs:
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           cat > bot.py <<'PY'
-          import json, os, re, sys
+          import json, os, re, socket, sys
           from urllib.parse import urljoin, urlparse
           import requests
           from bs4 import BeautifulSoup
@@ -34,22 +34,43 @@ jobs:
 
           def parse(html):
               soup = BeautifulSoup(html, "html.parser")
-              dated, other = {}, {}
+              jobs = {}
               for a in soup.find_all("a", href=True):
                   link = urljoin(URL, a["href"]).split("#")[0]
                   p = urlparse(link)
                   title = " ".join(a.get_text(" ").split())
                   if p.netloc != urlparse(URL).netloc or not title:
                       continue
-                  if re.search(r"\d{2}\.\d{2}\.\d{4}", title):
-                      dated[link] = title
-                  elif re.match(r"/oferty-pracy/(?!page/)[^/]+", p.path):
-                      other[link] = title
-              return dated or other
+                  if re.match(r"/oferty-pracy/(?!page/)[^/]+", p.path):
+                      jobs[link] = title
+              return jobs
+
+          def fix_dns():
+              host = urlparse(URL).netloc
+              try:
+                  socket.getaddrinfo(host, 443)
+                  return
+              except socket.gaierror:
+                  pass
+              ips = []
+              for api in ("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"):
+                  try:
+                      r = requests.get(api, params={"name": host, "type": "A"},
+                                       headers={"accept": "application/dns-json"}, timeout=30)
+                      ips = [x["data"] for x in r.json().get("Answer", []) if x["type"] == 1]
+                  except Exception as e:
+                      print(e)
+                  if ips:
+                      break
+              if not ips:
+                  raise ValueError("адрес сайта не найден даже через запасной DNS")
+              original = socket.getaddrinfo
+              socket.getaddrinfo = lambda h, *a, **k: original(ips[0] if h == host else h, *a, **k)
 
           def main():
               state = json.load(open("seen.json")) if os.path.exists("seen.json") else None
               try:
+                  fix_dns()
                   r = requests.get(URL, timeout=60, headers={"User-Agent": "personal-vacancy-bot"})
                   r.raise_for_status()
                   jobs = parse(r.text)
